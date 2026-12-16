@@ -1,0 +1,70 @@
+name: Build AAPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream AAPS tag or branch to build (e.g. 3.3.2.0)"
+        required: true
+        default: "master"
+      java:
+        description: "JDK version (check upstream docs for your version)"
+        required: true
+        default: "21"
+
+permissions:
+  contents: write # needed to create the release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream AAPS
+        uses: actions/checkout@v5
+        with:
+          repository: nightscout/AndroidAPS
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java }}
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Add swap (runner has only ~7 GB RAM)
+        run: |
+          sudo fallocate -l 8G /mnt/aaps-swap
+          sudo chmod 600 /mnt/aaps-swap
+          sudo mkswap /mnt/aaps-swap
+          sudo swapon /mnt/aaps-swap
+          free -h
+
+      - name: Decode keystore
+        run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/aaps.jks"
+
+      - name: Build signed full release APK
+        run: |
+          ./gradlew :app:assembleFullRelease \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:+UseParallelGC -Xss4m" \
+            -Dkotlin.daemon.jvm.options="-Xmx1g" \
+            -Dkotlin.compiler.execution.strategy="in-process" \
+            -Dorg.gradle.workers.max=1 \
+            -Dorg.gradle.parallel=false \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/aaps.jks" \
+            -Pandroid.injected.signing.store.password="${{ secrets.KEYSTORE_PASSWORD }}" \
+            -Pandroid.injected.signing.key.alias="${{ secrets.KEY_ALIAS }}" \
+            -Pandroid.injected.signing.key.password="${{ secrets.KEY_PASSWORD }}"
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -n1)
+          echo "Built: $APK"
+          gh release create "aaps-${{ inputs.ref }}-${{ github.run_number }}" "$APK" \
+            --repo "${{ github.repository }}" \
+            --title "AAPS ${{ inputs.ref }}" \
+            --notes "Built from nightscout/AndroidAPS @ ${{ inputs.ref }}"
